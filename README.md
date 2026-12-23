@@ -7,6 +7,7 @@ Etkileşimli tahtalar için **Tahta Yöneticisi** panelinin güncelleme deposu. 
 | `tahta-yonetici.deb` | Tahtaya kurulan panel (Pardus ETAP) |
 | `SURUM` | Yayındaki sürüm ve paketin SHA256 özeti |
 | `SURUM.sig` | `SURUM` dosyasının yönetim anahtarıyla imzası |
+| `kurulum/` | Tahtaların USB'siz aldığı imzalı tahta kurulumu |
 
 **Kurulum:** `tahta-yonetici.deb` dosyasını tahtaya kurun, menüden **Tahta Yöneticisi**'ni açın. Panel yalnızca yönetim USB'si takılıyken çalışır; yönetim anahtarı bu depoda ve pakette yoktur.
 
