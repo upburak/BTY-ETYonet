@@ -8,7 +8,7 @@ set -e
 
 K=tahtayonetici
 # Kurulum betiğinde her değişiklikte aşağıdaki sayıyı ARTIRIN: USB'den güncelleme yalnızca daha büyük sürümü kabul eder (satırda başka yazı olmasın).
-TAHTA_SURUM=2026122401
+TAHTA_SURUM=2026122402
 HOME_K=/var/lib/$K   # /home dışında: giriş ekranında çıkmaz, /home sıfırlanırsa etkilenmez
 PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIMOAfT9QUlK6Qdbqmd4Pj/4oEGFcaoKFkKkounU57x2 tahta-yonetici'
 
@@ -948,6 +948,92 @@ systemctl enable tahta-esle-sunucu.service tahta-esle.timer >/dev/null 2>&1 || t
 systemctl restart tahta-esle-sunucu.service >/dev/null 2>&1 || true   # yeni kodla başlasın
 systemctl start --no-block tahta-esle.timer >/dev/null 2>&1 || true
 
+# Saat: yanlış saat zamanlamayı ve site yolunu bozar. Açılışta ve saatte bir internetten denetlenir.
+cat > /usr/local/sbin/tahta-saat.py <<'SAAT_SON'
+#!/usr/bin/env python3
+# Saat zaten eşitse (NTP) dokunmaz; değilse web sunucusunun bildirdiği saate bakar, 1 dakikadan fazla sapmışsa düzeltir.
+# https kullanılmaz: saati çok yanlış tahtada sertifika denetimi geçmez.
+import email.utils, subprocess, sys, time, urllib.error, urllib.request
+
+KAYNAKLAR = ("http://depo.etap.org.tr/", "http://btytechno.com/et/tahta.php")
+EN_ESKI = 1798070400  # 24.12.2026: bundan eski saat bildiren kaynağa inanma
+ZAMANLAYICILAR = ("tahta-uyar.timer", "tahta-oturum.timer", "tahta-kapat.timer")
+
+
+def cikti(*komut):
+    return subprocess.run(komut, capture_output=True, text=True, timeout=30).stdout.strip()
+
+
+def gercek_saat():
+    for adres in KAYNAKLAR:
+        istek = urllib.request.Request(adres, headers={"User-Agent": "TahtaYoneticisi/1", "Cache-Control": "no-cache"})
+        try:
+            try:
+                b = urllib.request.urlopen(istek, timeout=10).headers
+            except urllib.error.HTTPError as e:
+                b = e.headers  # 404 yanıtında da saat vardır
+            if b.get("Age"):  # ara sunucunun sakladığı eski yanıt: saati de eskidir
+                continue
+            t = email.utils.parsedate_to_datetime(b["Date"]).timestamp()
+        except Exception:
+            continue
+        if t > EN_ESKI:
+            return t
+    return None
+
+
+def duzelt():
+    if cikti("timedatectl", "show", "-p", "NTPSynchronized", "--value") == "yes":
+        return True
+    t = gercek_saat()
+    if t is None:
+        return False
+    if abs(t - time.time()) > 60:
+        eski = time.strftime("%d.%m.%Y %H:%M")
+        # Saat ileri alınınca systemd kaçmış akşam kapanışını hemen çalıştırır, tahta ders ortasında kapanırdı
+        acik = [z for z in ZAMANLAYICILAR if cikti("systemctl", "is-active", z) == "active"]
+        if acik:
+            subprocess.run(["systemctl", "stop", *acik], check=True, timeout=30)
+        try:
+            subprocess.run(["date", "-s", "@%d" % t], check=True, stdout=subprocess.DEVNULL, timeout=30)
+        finally:
+            if acik:
+                subprocess.run(["systemctl", "start", *acik], timeout=30)
+        subprocess.run(["hwclock", "-w"], timeout=30)
+        print("saat düzeltildi:", eski, "yerine", time.strftime("%d.%m.%Y %H:%M"), flush=True)
+    subprocess.run(["timedatectl", "set-ntp", "true"], timeout=30)
+    return True
+
+
+if __name__ == "__main__":
+    for _ in range(10):  # açılışta ağ geç gelebilir
+        if duzelt():
+            sys.exit()
+        time.sleep(30)
+    print("saat denetlenemedi: internete ulaşılamıyor", flush=True)
+SAAT_SON
+chmod 755 /usr/local/sbin/tahta-saat.py
+cat > /etc/systemd/system/tahta-saat.service <<'U_SON'
+[Unit]
+Description=Tahta saatini internetten denetleme
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tahta-saat.py
+TimeoutStartSec=900
+U_SON
+cat > /etc/systemd/system/tahta-saat.timer <<'U_SON'
+[Unit]
+Description=Tahta saat denetimi (acilista ve saatte bir)
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=1h
+[Install]
+WantedBy=timers.target
+U_SON
+systemctl daemon-reload
+systemctl enable --now tahta-saat.timer >/dev/null 2>&1 || true
+systemctl start --no-block tahta-saat.service >/dev/null 2>&1 || true
+
 # Site üzerinden durum ve iş: panel tahtanın ağına ulaşamadığında kullanır. Tahta yalnızca dışarı bağlanır, port açılmaz.
 cat > /usr/local/sbin/tahta-site.py <<'SITE_SON'
 #!/usr/bin/env python3
@@ -1216,6 +1302,7 @@ kontrol "Tahta ajanı kurulu"           "[ -x /usr/local/sbin/tahta-ajan.py ] &&
 kontrol "Ajan için GTK3 var"           "python3 -c 'import gi; from gi.repository import Gtk'"
 kontrol "USB sessiz güncelleme hazır"   "[ -x /usr/local/sbin/tahta-usb ] && systemctl is-enabled --quiet tahta-usb.timer"
 kontrol "Tahtalar arası güncelleme hazır" "[ -x /usr/local/sbin/tahta-esle.py ] && systemctl is-enabled --quiet tahta-esle.timer && systemctl is-enabled --quiet tahta-esle-sunucu.service"
+kontrol "Saat denetimi hazır"          "[ -x /usr/local/sbin/tahta-saat.py ] && systemctl is-enabled --quiet tahta-saat.timer"
 kontrol "Site bildirimi hazır"          "[ -x /usr/local/sbin/tahta-site.py ] && systemctl is-enabled --quiet tahta-site.service"
 kontrol "Ekran/komut yardımcısı kurulu" "[ -x /usr/local/sbin/tahta-ekran ] && grep -q tahta-ekran /etc/sudoers.d/tahta-yonetici"
 kontrol "Şifresiz yenileme hazır"      "[ -x /usr/local/sbin/tahta-guncelle ] && [ -s /etc/ssh/tahta-anahtar/imzacilar ]"
