@@ -8,7 +8,7 @@ set -e
 
 K=tahtayonetici
 # Kurulum betiğinde her değişiklikte aşağıdaki sayıyı ARTIRIN: USB'den güncelleme yalnızca daha büyük sürümü kabul eder (satırda başka yazı olmasın).
-TAHTA_SURUM=2026122303
+TAHTA_SURUM=2026122401
 HOME_K=/var/lib/$K   # /home dışında: giriş ekranında çıkmaz, /home sıfırlanırsa etkilenmez
 PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIMOAfT9QUlK6Qdbqmd4Pj/4oEGFcaoKFkKkounU57x2 tahta-yonetici'
 
@@ -948,9 +948,172 @@ systemctl enable tahta-esle-sunucu.service tahta-esle.timer >/dev/null 2>&1 || t
 systemctl restart tahta-esle-sunucu.service >/dev/null 2>&1 || true   # yeni kodla başlasın
 systemctl start --no-block tahta-esle.timer >/dev/null 2>&1 || true
 
+# Site üzerinden durum ve iş: panel tahtanın ağına ulaşamadığında kullanır. Tahta yalnızca dışarı bağlanır, port açılmaz.
+cat > /usr/local/sbin/tahta-site.py <<'SITE_SON'
+#!/usr/bin/env python3
+# Durumu tahtanın SSH makine anahtarıyla imzalayıp siteye yollar. Gelen işi ancak yönetim anahtarının imzası
+# geçerliyse, bu tahta içinse, süresi dolmadıysa ve ilk kez geldiyse tahtayonetici hesabıyla çalıştırır.
+import base64, hashlib, json, os, random, re, signal, ssl, subprocess, tempfile, threading, time, urllib.request
+
+SITE = "https://btytechno.com/et/tahta.php"
+ANAHTAR = "/etc/ssh/ssh_host_ed25519_key"
+IMZACI = "/etc/ssh/tahta-anahtar/imzacilar"
+GORULEN = "/var/lib/tahta/site-isler"
+HESAP = "tahtayonetici"
+CIKTI = 150000
+KIMLIK = hashlib.sha256(("tahta-site:" + open("/etc/machine-id").read().strip()).encode()).hexdigest()[:32]
+BILGI = """i=$(ip route show default | awk '/default/ {print $5; exit}')
+echo "ip:$(ip -4 -o addr show dev "$i" scope global | awk '{split($4,a,"/"); print a[1]; exit}')"
+if [ -d "/sys/class/net/$i/wireless" ]; then echo tur:kablosuz; else echo tur:kablolu; fi
+echo "surum:$(cat /etc/tahta-surum 2>/dev/null)"
+loginctl list-sessions --no-legend 2>/dev/null | while read -r id _ u _; do
+  [ "$(loginctl show-session $id -p Active --value)" = yes ] && [ "$(loginctl show-session $id -p Class --value)" = user ] &&
+    case "$(loginctl show-session $id -p Type --value)" in x11|wayland) echo "kullanici:$u";; esac
+done"""
+kilit, uyan = threading.Lock(), threading.Event()
+alinan, sonuclar = [], []
+
+
+def bilgi():
+    b = {"kullanici": []}
+    out = subprocess.run(["sh", "-c", BILGI], capture_output=True, text=True, timeout=20).stdout
+    for ad, _, deger in (s.partition(":") for s in out.splitlines()):
+        if ad == "kullanici":
+            b[ad].append(deger)
+        elif deger:
+            b[ad] = deger
+    return b
+
+
+def imzala(veri):
+    return subprocess.run(["ssh-keygen", "-Y", "sign", "-f", ANAHTAR, "-n", "tahta-durum"], input=veri,
+                          capture_output=True, check=True, timeout=20).stdout
+
+
+def imza_gecerli(veri, imza):
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(imza)
+        f.flush()
+        return subprocess.run(["ssh-keygen", "-Y", "verify", "-f", IMZACI, "-I", "tahtayonetici", "-n", "tahta-is", "-s", f.name],
+                              input=veri, capture_output=True, timeout=20).returncode == 0
+
+
+def ilk_kez(kimlik):
+    """İş numarasını çalıştırmadan ÖNCE diske yazar: elektrik kesilse de aynı iş ikinci kez çalışmaz."""
+    try:
+        with open(GORULEN) as f:
+            eski = f.read().split()
+    except OSError:
+        eski = []
+    if kimlik in eski:
+        return False
+    with open(GORULEN + ".yeni", "w") as f:
+        f.write("\n".join(eski[-1000:] + [kimlik]))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(GORULEN + ".yeni", GORULEN)
+    return True
+
+
+def calistir(i):
+    p = subprocess.Popen(["runuser", "-u", HESAP, "--", "sh", "-c", i["komut"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True, cwd="/")
+    try:
+        cikti, hata = p.communicate(base64.b64decode(i["girdi"]), timeout=min(int(i["sure"]), 3600))
+        kod = p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        cikti, hata, kod = b"", "tahtada süre doldu".encode(), 124
+    with kilit:
+        sonuclar.append({"id": i["id"], "kod": kod, "cikti": cikti[-CIKTI:].decode("utf-8", "replace"), "hata": hata[-20000:].decode("utf-8", "replace")})
+    uyan.set()
+
+
+def is_al(ham, imza):
+    if not imza_gecerli(ham, imza):
+        return print("imzası geçersiz iş reddedildi", flush=True)
+    i = json.loads(ham)
+    if i["hedef"] != KIMLIK or not re.fullmatch("[0-9a-f]{32}", i["id"]):
+        return print("başka tahtanın işi reddedildi", flush=True)
+    kalan = i["son"] - time.time()
+    if not 0 < kalan < 900:
+        with kilit:
+            sonuclar.append({"id": i["id"], "kod": 97, "cikti": "", "hata": "işin süresi geçmiş ya da tahtanın saati yanlış: " + time.strftime("%d.%m.%Y %H:%M")})
+        return uyan.set()
+    if not ilk_kez(i["id"]):
+        return
+    with kilit:
+        alinan.append(i["id"])
+    uyan.set()
+    threading.Thread(target=calistir, args=(i,), daemon=True).start()
+
+
+def tur():
+    with kilit:
+        giden_a, giden_s = list(alinan), sonuclar[:1]  # sonuçlar tek tek: istek sitenin boy sınırını aşmasın
+    veri = json.dumps(dict(bilgi(), zaman=time.time(), kimlik=KIMLIK, alindi=giden_a, sonuc=giden_s)).encode()
+    b64 = lambda b: base64.b64encode(b).decode()  # base64: sitenin güvenlik duvarı komut metnini saldırı sanmasın
+    istek = urllib.request.Request(SITE, json.dumps({"kim": "tahta", "v": b64(veri), "i": b64(imzala(veri))}).encode(),
+                                   {"Content-Type": "application/json", "User-Agent": "TahtaYoneticisi/1"})
+    tls = ssl.create_default_context()
+    tls.verify_flags &= ~ssl.VERIFY_X509_STRICT  # okul ağının sertifikasında eksik alan var; zincir ve ad yine doğrulanır
+    with urllib.request.urlopen(istek, timeout=20, context=tls) as r:
+        j = json.loads(r.read(4000000))
+    with kilit:
+        alinan[:] = [a for a in alinan if a not in giden_a]
+        sonuclar[:] = [s for s in sonuclar if s["id"] not in j["tamam"]]
+        if sonuclar:
+            uyan.set()
+    for x in j["isler"]:
+        try:
+            is_al(base64.b64decode(x["veri"]), base64.b64decode(x["imza"]))
+        except Exception as e:
+            print("iş okunamadı:", repr(e)[:200], flush=True)
+    return 3 if j["hizli"] else 30
+
+
+def main():
+    son_hata, bekle = "", 30
+    while True:
+        uyan.clear()
+        try:
+            bekle = tur()
+            if son_hata:
+                print("siteye yeniden ulaşıldı", flush=True)
+            son_hata = ""
+        except Exception as e:
+            h = repr(e)[:300]
+            if h != son_hata:  # günlük aynı satırla dolmasın
+                print("siteye bildirilemedi:", h, flush=True)
+            son_hata, bekle = h, min(max(bekle, 30) * 2, 300)
+            time.sleep(3)
+        uyan.wait(bekle * random.uniform(0.9, 1.1))
+
+
+if __name__ == "__main__":
+    main()
+SITE_SON
+chmod 755 /usr/local/sbin/tahta-site.py
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A
+cat > /etc/systemd/system/tahta-site.service <<'U_SON'
+[Unit]
+Description=Tahta durumunu siteye bildirme ve imzali is alma
+After=network.target
+[Service]
+ExecStart=/usr/local/sbin/tahta-site.py
+Restart=always
+RestartSec=30
+KillMode=process
+[Install]
+WantedBy=multi-user.target
+U_SON
+systemctl daemon-reload
+systemctl enable tahta-site.service >/dev/null 2>&1 || true
+
 # Şifresiz kurulum yenileme: yalnızca yönetim anahtarıyla İMZALANMIŞ kurulum betiğini root olarak çalıştırır
 echo "$K $(echo "$PUB" | cut -d' ' -f1-2)" > /etc/ssh/tahta-anahtar/imzacilar
 chmod 644 /etc/ssh/tahta-anahtar/imzacilar
+systemctl restart tahta-site.service >/dev/null 2>&1 || true
 cat > /usr/local/sbin/tahta-guncelle <<'GUNCELLE_SON'
 #!/bin/sh
 # Yönetici /tmp/tahta-kurulum.sh ve .sig dosyalarını bırakır; imza doğrulanırsa kopyası root olarak çalışır.
@@ -1053,6 +1216,7 @@ kontrol "Tahta ajanı kurulu"           "[ -x /usr/local/sbin/tahta-ajan.py ] &&
 kontrol "Ajan için GTK3 var"           "python3 -c 'import gi; from gi.repository import Gtk'"
 kontrol "USB sessiz güncelleme hazır"   "[ -x /usr/local/sbin/tahta-usb ] && systemctl is-enabled --quiet tahta-usb.timer"
 kontrol "Tahtalar arası güncelleme hazır" "[ -x /usr/local/sbin/tahta-esle.py ] && systemctl is-enabled --quiet tahta-esle.timer && systemctl is-enabled --quiet tahta-esle-sunucu.service"
+kontrol "Site bildirimi hazır"          "[ -x /usr/local/sbin/tahta-site.py ] && systemctl is-enabled --quiet tahta-site.service"
 kontrol "Ekran/komut yardımcısı kurulu" "[ -x /usr/local/sbin/tahta-ekran ] && grep -q tahta-ekran /etc/sudoers.d/tahta-yonetici"
 kontrol "Şifresiz yenileme hazır"      "[ -x /usr/local/sbin/tahta-guncelle ] && [ -s /etc/ssh/tahta-anahtar/imzacilar ]"
 kontrol "SSH kendini yeniden başlatır" "systemctl show ssh -p Restart | grep -q always"
