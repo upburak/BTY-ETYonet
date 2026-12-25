@@ -8,7 +8,7 @@ set -e
 
 K=tahtayonetici
 # Kurulum betiğinde her değişiklikte aşağıdaki sayıyı ARTIRIN: USB'den güncelleme yalnızca daha büyük sürümü kabul eder (satırda başka yazı olmasın).
-TAHTA_SURUM=2026122403
+TAHTA_SURUM=2026122501
 HOME_K=/var/lib/$K   # /home dışında: giriş ekranında çıkmaz, /home sıfırlanırsa etkilenmez
 PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIMOAfT9QUlK6Qdbqmd4Pj/4oEGFcaoKFkKkounU57x2 tahta-yonetici'
 
@@ -529,6 +529,7 @@ def main():
         alan = alan_oku()
         alt = alan.y + alan.height
         kendi = (kart.get_window(), bal.get_window())
+        Gdk.error_trap_push()  # sorgu sırasında kapanan pencere (BadWindow) ajanı kapatmasın
         try:
             for w in Gdk.Screen.get_default().get_window_stack() or []:
                 if w in kendi:
@@ -542,6 +543,8 @@ def main():
                     alt = min(alt, r.y)
         except Exception:
             pass  # panel bulunamazsa çalışma alanının altı kullanılır
+        finally:
+            Gdk.error_trap_pop_ignored()
         return alt
 
     son_yer = [None]
@@ -1311,6 +1314,7 @@ cat > /usr/local/sbin/tahta-ekran <<'EKRAN_SON'
 # mesaj : stdin'deki metni açık masaüstü oturumlarında pencere olarak gösterir
 # ac    : stdin'deki http(s) adresini ya da tahtadaki dosyayı oturumlarda açar
 # cikis : tüm masaüstü oturumlarını kapatır (giriş ekranına döner, yetkililer dahil)
+# ajan  : sağ alttaki tahta ajanı çalışmayan oturumlarda onu başlatır (tahta-ajan.timer çağırır)
 # komut : stdin'deki betiği root olarak çalıştırır (en çok 10 dakika)
 oturumlar() {
   loginctl list-sessions --no-legend | while read -r id uid user _; do
@@ -1327,7 +1331,7 @@ oturumda() { # kullanici uid komut... : kullanıcının ekranında arka planda �
   done
   [ -n "$e" ] || e=DISPLAY=:0
   # shellcheck disable=SC2086
-  setsid runuser -u "$u" -- env $e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+  ${BASLAT:-setsid} runuser -u "$u" -- env $e DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
     XDG_RUNTIME_DIR="/run/user/$uid" "$@" </dev/null >/dev/null 2>&1 &
 }
 herkese() { # komut... : tüm masaüstü oturumlarında; oturum yoksa hata
@@ -1356,12 +1360,39 @@ case "$1" in
     n=0
     for id in $(oturumlar | cut -d' ' -f1); do loginctl terminate-session "$id" && n=$((n + 1)); done
     echo "$n oturum kapatıldı" ;;
+  ajan)
+    BASLAT="systemd-run --quiet --collect"  # zamanlayıcı hizmeti bitince ajan kapanmasın
+    oturumlar | while read -r _ uid user; do
+      pgrep -u "$user" -f /usr/local/sbin/tahta-ajan.py >/dev/null && continue
+      oturumda "$user" "$uid" HOME="$(getent passwd "$user" | cut -d: -f6)" GDK_BACKEND=x11 python3 /usr/local/sbin/tahta-ajan.py
+      wait
+      echo "ajan başlatıldı: $user"
+    done ;;
   komut)
     timeout 600 bash -s 2>&1 ;;
-  *) echo "kullanım: tahta-ekran mesaj|ac|cikis|komut"; exit 2 ;;
+  *) echo "kullanım: tahta-ekran mesaj|ac|cikis|ajan|komut"; exit 2 ;;
 esac
 EKRAN_SON
 chmod 755 /usr/local/sbin/tahta-ekran
+# Ajan oturum açılışında başlar; kapanırsa ya da kurulum açık oturumda yapıldıysa buradan başlatılır
+cat > /etc/systemd/system/tahta-ajan.service <<'U_SON'
+[Unit]
+Description=Tahta ajani calismiyorsa baslat
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tahta-ekran ajan
+U_SON
+cat > /etc/systemd/system/tahta-ajan.timer <<'U_SON'
+[Unit]
+Description=Tahta ajani denetimi (dakikada bir)
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+[Install]
+WantedBy=timers.target
+U_SON
+systemctl daemon-reload
+systemctl enable --now tahta-ajan.timer >/dev/null 2>&1 || true
 
 echo "$K ALL=(root) NOPASSWD: /usr/sbin/userdel *, /usr/bin/apt-get install -y *, /usr/bin/apt-get remove -y *, /usr/bin/apt-get update, /usr/bin/apt-get upgrade -y, /usr/bin/systemctl reboot, /usr/bin/systemctl poweroff, /usr/local/sbin/tahta-zamanla uygula, /usr/local/sbin/tahta-guncelle \"\", /usr/local/sbin/tahta-ekran mesaj, /usr/local/sbin/tahta-ekran ac, /usr/local/sbin/tahta-ekran cikis, /usr/local/sbin/tahta-ekran komut" > /etc/sudoers.d/tahta-yonetici
 chmod 440 /etc/sudoers.d/tahta-yonetici
@@ -1389,7 +1420,7 @@ kontrol "Anahtar /home dışında da var" "grep -qF '$PUB' /etc/ssh/tahta-anahta
 kontrol "sudo izni geçerli"            "visudo -cf /etc/sudoers.d/tahta-yonetici"
 kontrol "Zamanlama yardımcısı kurulu"  "[ -x /usr/local/sbin/tahta-zamanla ] && grep -q tahta-zamanla /etc/sudoers.d/tahta-yonetici"
 kontrol "Geri sayım penceresi kurulu"  "[ -x /usr/local/sbin/tahta-geri-sayim.py ]"
-kontrol "Tahta ajanı kurulu"           "[ -x /usr/local/sbin/tahta-ajan.py ] && [ -f /etc/xdg/autostart/tahta-ajan.desktop ]"
+kontrol "Tahta ajanı kurulu"           "[ -x /usr/local/sbin/tahta-ajan.py ] && [ -f /etc/xdg/autostart/tahta-ajan.desktop ] && systemctl is-enabled --quiet tahta-ajan.timer"
 kontrol "Ajan için GTK3 var"           "python3 -c 'import gi; from gi.repository import Gtk'"
 kontrol "USB sessiz güncelleme hazır"   "[ -x /usr/local/sbin/tahta-usb ] && systemctl is-enabled --quiet tahta-usb.timer"
 kontrol "Tahtalar arası güncelleme hazır" "[ -x /usr/local/sbin/tahta-esle.py ] && systemctl is-enabled --quiet tahta-esle.timer && systemctl is-enabled --quiet tahta-esle-sunucu.service"
