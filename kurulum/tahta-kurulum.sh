@@ -8,7 +8,7 @@ set -e
 
 K=tahtayonetici
 # Kurulum betiğinde her değişiklikte aşağıdaki sayıyı ARTIRIN: USB'den güncelleme yalnızca daha büyük sürümü kabul eder (satırda başka yazı olmasın).
-TAHTA_SURUM=2026122402
+TAHTA_SURUM=2026122403
 HOME_K=/var/lib/$K   # /home dışında: giriş ekranında çıkmaz, /home sıfırlanırsa etkilenmez
 PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIMOAfT9QUlK6Qdbqmd4Pj/4oEGFcaoKFkKkounU57x2 tahta-yonetici'
 
@@ -71,6 +71,15 @@ oturumlar() {
     echo "$id $uid $user"
   done
 }
+vakti() { # zamanlayıcı şu an gerçekten vaktinde mi (en çok 10 dk geç)? Saat ileri alınınca systemd kaçmış saati hemen çalıştırır
+  simdi=$(date +%H:%M | awk -F: '{print $1 * 60 + $2}')
+  for t in $(sed -n 's/^OnCalendar=.* \([0-9:]*\):00$/\1/p' "$D/tahta-$1.timer"); do
+    f=$(( simdi - $(echo "$t" | awk -F: '{print $1 * 60 + $2}') ))
+    [ "$f" -ge 0 ] && [ "$f" -le 10 ] && return 0
+  done
+  echo "vakti değil, atlandı: tahta-$1 (saat değişmiş olabilir)"
+  return 1
+}
 birim() { # ad  saatler  komut
   [ -n "$2" ] || return 0
   printf '[Unit]\nDescription=Tahta %s\n[Service]\nType=oneshot\nExecStart=%s\n' "$1" "$3" > "$D/tahta-$1.service"
@@ -82,6 +91,7 @@ birim() { # ad  saatler  komut
 }
 case "$1" in
   uyar)
+    vakti uyar || exit 0
     # Kapatmaya kalan süre = sıradaki "oturum kapatma" zamanlayıcısı; okunamazsa 2 dk varsay
     s=$(systemctl show tahta-oturum.timer -p NextElapseUSecRealtime --value 2>/dev/null)
     son=; [ -n "$s" ] && son=$(date -d "$s" +%s 2>/dev/null)
@@ -136,7 +146,11 @@ case "$1" in
       done
       [ "$(date +%s)" -lt "$son" ] || break
     done ;;
+  aksam)
+    vakti kapat || exit 0
+    systemctl poweroff ;;
   kapat)
+    vakti oturum || exit 0
     oturumlar | while read -r id _; do loginctl terminate-session "$id"; done ;;
   uygula)
     GUNLER=; UYAR=; KAPAT=; POWEROFF=; MUAF=; BITIS=; KALDIR=
@@ -163,7 +177,7 @@ case "$1" in
       systemctl daemon-reload
       birim uyar "$UYAR" "/usr/local/sbin/tahta-zamanla uyar"
       birim oturum "$KAPAT" "/usr/local/sbin/tahta-zamanla kapat"
-      birim kapat "$POWEROFF" "/usr/bin/systemctl poweroff"
+      birim kapat "$POWEROFF" "/usr/local/sbin/tahta-zamanla aksam"
     else
       rm -f "$C"
     fi
@@ -173,12 +187,16 @@ case "$1" in
 esac
 ZAMANLA_SON
 chmod 755 /usr/local/sbin/tahta-zamanla
+# Önceden kurulmuş akşam kapanışı da vakit denetiminden geçsin
+if [ -f /etc/systemd/system/tahta-kapat.service ]; then
+  sed -i 's#^ExecStart=/usr/bin/systemctl poweroff$#ExecStart=/usr/local/sbin/tahta-zamanla aksam#' /etc/systemd/system/tahta-kapat.service
+fi
 
 # Geri sayım penceresi (tahta-zamanla geri-sayim çağırır): çarpısız, hep üstte, kapatılamaz; süre bitince kendi kapanır.
 # GTK3 (python3-gi) denenir, yoksa Tk; ikisi de yoksa 3 koduyla çıkar ve çağıran sıradaki yönteme geçer.
 cat > /usr/local/sbin/tahta-geri-sayim.py <<'GERI_SON'
 #!/usr/bin/env python3
-import sys, time
+import os, sys, time
 
 try:
     son = int(sys.argv[1])
@@ -186,7 +204,32 @@ except (IndexError, ValueError):
     sys.exit(2)
 ilk = time.time()
 toplam = max(1.0, son - ilk)
-YAZI = "Oturumunuz kapatılacak. Çalışmanızı kaydedin."
+YAZI = "Oturumunuz kapatılacak.\nÇalışmanızı kaydedin."
+SAG, ARA = 16, 4  # sağ altta, tahta ajanının kartının hemen üstünde
+DIZIN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+
+
+def alt_kenar(ekran_alti):
+    """Ajan kartının üst kenarı (kart yerini tahta-ajan-yer dosyasına yazar); ajan çalışmıyorsa kart kadar boşluk bırakılır."""
+    try:
+        y = int(open(os.path.join(DIZIN, "tahta-ajan-yer")).read())
+        if ekran_alti // 2 < y <= ekran_alti:
+            return y - ARA
+    except (OSError, ValueError):
+        pass
+    return ekran_alti - 62 - ARA
+
+
+def yerini_yaz(y):
+    """Ajanın uyarı balonu bu pencerenin üstünde çıksın."""
+    try:
+        with open(os.path.join(DIZIN, "tahta-geri-sayim-yer"), "w") as f:
+            f.write("%d %d" % (son, y))
+    except OSError:
+        pass
+
+
+os.environ.setdefault("GDK_BACKEND", "x11,wayland")  # Wayland'de pencere köşeye konamaz, önce x11
 
 
 def sure(k):
@@ -199,12 +242,12 @@ def gtk():
     from gi.repository import Gtk, Gdk, GLib
     css = Gtk.CssProvider()
     css.load_from_data(b"""
-        window { background-color: #111827; border: 3px solid #f59e0b; }
+        window { background-color: #111827; border: 2px solid #f59e0b; }
         label { color: #ffffff; }
-        label.yazi { font-size: 22px; }
-        label.sure { color: #fbbf24; font-size: 84px; font-weight: bold; }
-        progressbar trough { background-color: #374151; min-height: 12px; border: none; }
-        progressbar progress { background-color: #f59e0b; min-height: 12px; border: none; }
+        label.yazi { font-size: 13px; }
+        label.sure { color: #fbbf24; font-size: 30px; font-weight: bold; }
+        progressbar trough { background-color: #374151; min-height: 6px; border: none; }
+        progressbar progress { background-color: #f59e0b; min-height: 6px; border: none; }
     """)
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     pen = Gtk.Window(title="Oturum kapanacak")
@@ -212,12 +255,11 @@ def gtk():
     pen.set_keep_above(True)
     pen.set_resizable(False)
     pen.set_skip_taskbar_hint(True)
-    pen.set_position(Gtk.WindowPosition.CENTER)
-    pen.set_default_size(640, 300)
+    pen.set_accept_focus(False)  # yazı yazan öğretmenin elinden klavyeyi almasın
     pen.stick()
     pen.connect("delete-event", lambda *a: True)  # Alt+F4 vb. ile kapatılamaz
-    kutu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-    kutu.set_border_width(32)
+    kutu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    kutu.set_border_width(10)
     yazi = Gtk.Label(label=YAZI)
     yazi.get_style_context().add_class("yazi")
     say = Gtk.Label()
@@ -237,8 +279,17 @@ def gtk():
         cubuk.set_fraction(min(1.0, (time.time() - ilk) / toplam))
         return True
 
+    def konumla(*_):
+        e = Gdk.Display.get_default()
+        a = (e.get_primary_monitor() or e.get_monitor(0)).get_workarea()
+        g, y = pen.get_size()
+        ust = alt_kenar(a.y + a.height) - y
+        pen.move(a.x + a.width - g - SAG, ust)
+        yerini_yaz(ust)
+
     tik()
     GLib.timeout_add(1000, tik)
+    pen.connect("size-allocate", lambda *a: GLib.idle_add(konumla))
     pen.show_all()
     Gtk.main()
 
@@ -248,15 +299,17 @@ def tk():
     r = tkk.Tk()
     r.overrideredirect(True)  # çarpı yok
     r.attributes("-topmost", True)
-    g, y = 640, 300
-    r.geometry("%dx%d+%d+%d" % (g, y, (r.winfo_screenwidth() - g) // 2, (r.winfo_screenheight() - y) // 2))
+    g, y = 240, 125
+    ust = alt_kenar(r.winfo_screenheight()) - y
+    r.geometry("%dx%d+%d+%d" % (g, y, r.winfo_screenwidth() - g - SAG, ust))
+    yerini_yaz(ust)
     r.configure(bg="#111827", highlightbackground="#f59e0b", highlightcolor="#f59e0b", highlightthickness=3)
-    tkk.Label(r, text=YAZI, font=("sans", 16), fg="#ffffff", bg="#111827").pack(pady=(30, 0))
-    say = tkk.Label(r, font=("sans", 58, "bold"), fg="#fbbf24", bg="#111827")
+    tkk.Label(r, text=YAZI, font=("sans", 10), fg="#ffffff", bg="#111827").pack(pady=(8, 0))
+    say = tkk.Label(r, font=("sans", 22, "bold"), fg="#fbbf24", bg="#111827")
     say.pack(expand=True)
-    cv = tkk.Canvas(r, height=12, bg="#374151", highlightthickness=0)
-    cv.pack(fill="x", padx=32, pady=(0, 32))
-    dolu = cv.create_rectangle(0, 0, 0, 12, fill="#f59e0b", width=0)
+    cv = tkk.Canvas(r, height=6, bg="#374151", highlightthickness=0)
+    cv.pack(fill="x", padx=10, pady=(0, 10))
+    dolu = cv.create_rectangle(0, 0, 0, 6, fill="#f59e0b", width=0)
 
     def tik():
         k = int(son - time.time())
@@ -264,7 +317,7 @@ def tk():
             r.destroy()
             return
         say.config(text=sure(k))
-        cv.coords(dolu, 0, 0, cv.winfo_width() * min(1.0, (time.time() - ilk) / toplam), 12)
+        cv.coords(dolu, 0, 0, cv.winfo_width() * min(1.0, (time.time() - ilk) / toplam), 6)
         r.lift()
         r.after(1000, tik)
 
@@ -394,7 +447,7 @@ window { background: transparent; }
         border: 1px solid rgba(160,190,255,.55); border-radius: 12px; }
 .et { color: #a9c0ff; font-size: 8pt; }
 .sure { color: #ffffff; font-size: 17px; font-weight: bold; }
-.bal { border-radius: 12px; }
+.bal { border-radius: 12px; padding: 12px; }
 .bal label { color: #ffffff; font-size: 12px; }
 .bal .bas { color: #fcd34d; font-weight: bold; font-size: 13px; }
 button.d { min-width: 30px; min-height: 30px; padding: 0; border-radius: 50%; color: #ffffff;
@@ -469,7 +522,7 @@ def main():
     kutu.pack_start(rev, False, False, 0)
     kart.add(kutu)
 
-    d = {"kapat_isi": None, "onay": None, "onay_bitis": 0.0}
+    d = {"kapat_isi": None, "bal_isi": None, "solma_isi": None, "onay": None, "onay_bitis": 0.0}
 
     def panel_ustu():
         """Alttaki Pardus panelinin üst kenarı (ekran y'si); panel yoksa çalışma alanının altı. Panel her saniye yeniden aranır."""
@@ -500,6 +553,11 @@ def main():
         if yer != son_yer[0]:
             son_yer[0] = yer
             kart.move(*yer)
+            try:  # geri sayım penceresi kartın hemen üstüne yerleşir
+                with open(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tahta-ajan-yer"), "w") as f:
+                    f.write(str(yer[1]))
+            except OSError:
+                pass
 
     kart.connect("size-allocate", lambda *a: GLib.idle_add(konumla))
 
@@ -507,6 +565,11 @@ def main():
         rev.set_reveal_child(False)
         d["kapat_isi"] = None
         return False
+
+    def simdi_kapat():
+        if d["kapat_isi"]:  # eski sayaç kalırsa hemen yeniden açılan paneli erken kapatır
+            GLib.source_remove(d["kapat_isi"])
+        kapat()
 
     def ac(sure_sn=5):
         rev.set_reveal_child(True)
@@ -531,6 +594,7 @@ def main():
             calistir(ad)
         else:  # Yeniden başlat/Kapat için yanlışlıkla dokunmaya karşı ikinci dokunuş
             d["onay"], d["onay_bitis"] = ad, time.monotonic() + 4
+            et.set_text("TEKRAR DOKUN")
 
     for ad, sinif, ikon in (("cikis", "m", "system-log-out-symbolic"), ("yeniden", "p", "view-refresh-symbolic"),
                             ("kapat", "k", "system-shutdown-symbolic")):
@@ -544,14 +608,13 @@ def main():
             b.get_style_context().add_class(s)
         b.connect("clicked", lambda _, a=ad: bas(a))
         dugmeler.pack_start(b, False, False, 0)
-    saat.connect("button-press-event", lambda *a: ac() if not rev.get_reveal_child() else kapat())
+    saat.connect("button-press-event", lambda *a: ac() if not rev.get_reveal_child() else simdi_kapat())
 
     # Uyarı baloncuğu: karttan yukarı doğru açılır, yumuşakça belirip kaybolur
     bal = pencere()
     bkutu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
     bkutu.get_style_context().add_class("kart")
     bkutu.get_style_context().add_class("bal")
-    bkutu.set_border_width(12)
     bal.set_size_request(160, -1)  # en az bu kadar; metne göre yana ve aşağı büyür
     b_bas, b_alt = etiket("", "bas"), etiket("", "alt")
     for e in (b_bas, b_alt):  # uzun metin taşmaz: satıra sarılır, kutu metne göre büyür
@@ -568,11 +631,23 @@ def main():
             o = bal.get_opacity() + adim
             bal.set_opacity(min(1.0, max(0.0, o)))
             if (adim > 0 and o >= hedef) or (adim < 0 and o <= hedef):
+                d["solma_isi"] = None
                 if sonra:
                     sonra()
                 return False
             return True
-        GLib.timeout_add(25, f)
+        if d["solma_isi"]:  # kaybolmakta olan uyarı, üstüne gelen yenisini gizlemesin
+            GLib.source_remove(d["solma_isi"])
+        d["solma_isi"] = GLib.timeout_add(25, f)
+
+    def balon_alti():
+        """Kartın üstü; oturum kapatma geri sayımı ekrandaysa onun üstü."""
+        y = kart.get_position()[1]
+        try:
+            son, ust = map(int, dosya_oku(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tahta-geri-sayim-yer")).split())
+            return min(y, ust) if son > time.time() else y
+        except ValueError:
+            return y
 
     def balon(metin, baslik="Ders bitmek üzere"):
         b_bas.set_text(baslik)
@@ -583,9 +658,16 @@ def main():
         boyut = bal.get_preferred_size()[1]  # metne göre doğal boyut
         w, h = boyut.width, boyut.height
         alan = alan_oku()
-        bal.move(alan.x + alan.width - w - 16, kart.get_position()[1] - h - 8)
+        bal.move(alan.x + alan.width - w - 16, balon_alti() - h - 8)
         solma(1.0, 0.1)
-        GLib.timeout_add_seconds(9, lambda: (solma(0.0, -0.1, bal.hide), False)[1])
+        if d["bal_isi"]:  # önceki uyarının sayacı yenisini erken gizlemesin
+            GLib.source_remove(d["bal_isi"])
+
+        def gizle():
+            d["bal_isi"] = None
+            solma(0.0, -0.1, bal.hide)
+            return False
+        d["bal_isi"] = GLib.timeout_add_seconds(9, gizle)
 
     gosterildi = set()
     # Gösterilenler dosyada tutulur: ajan yeniden başlayınca (ya da yeni oturumda) aynı haber tekrarlanmaz,
@@ -960,6 +1042,15 @@ EN_ESKI = 1798070400  # 24.12.2026: bundan eski saat bildiren kaynağa inanma
 ZAMANLAYICILAR = ("tahta-uyar.timer", "tahta-oturum.timer", "tahta-kapat.timer")
 
 
+class Yonlendirme(urllib.request.HTTPRedirectHandler):
+    """https'ye yönlendirmeyi izleme: saati yanlış tahtada sertifika geçmez, 301 yanıtının saati yeter."""
+    def redirect_request(self, *a):
+        return None
+
+
+ac = urllib.request.build_opener(Yonlendirme).open
+
+
 def cikti(*komut):
     return subprocess.run(komut, capture_output=True, text=True, timeout=30).stdout.strip()
 
@@ -969,9 +1060,9 @@ def gercek_saat():
         istek = urllib.request.Request(adres, headers={"User-Agent": "TahtaYoneticisi/1", "Cache-Control": "no-cache"})
         try:
             try:
-                b = urllib.request.urlopen(istek, timeout=10).headers
+                b = ac(istek, timeout=10).headers
             except urllib.error.HTTPError as e:
-                b = e.headers  # 404 yanıtında da saat vardır
+                b = e.headers  # 301 ve 404 yanıtında da saat vardır
             if b.get("Age"):  # ara sunucunun sakladığı eski yanıt: saati de eskidir
                 continue
             t = email.utils.parsedate_to_datetime(b["Date"]).timestamp()
