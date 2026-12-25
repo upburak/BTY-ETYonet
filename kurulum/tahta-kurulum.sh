@@ -8,7 +8,7 @@ set -e
 
 K=tahtayonetici
 # Kurulum betiğinde her değişiklikte aşağıdaki sayıyı ARTIRIN: USB'den güncelleme yalnızca daha büyük sürümü kabul eder (satırda başka yazı olmasın).
-TAHTA_SURUM=2026122501
+TAHTA_SURUM=2026122504
 HOME_K=/var/lib/$K   # /home dışında: giriş ekranında çıkmaz, /home sıfırlanırsa etkilenmez
 PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIMOAfT9QUlK6Qdbqmd4Pj/4oEGFcaoKFkKkounU57x2 tahta-yonetici'
 
@@ -346,7 +346,7 @@ import datetime, getpass, hashlib, os, shutil, socket, subprocess, sys, time
 
 CONF = "/etc/tahta-zamanla.conf"
 IMZACI = "/etc/ssh/tahta-anahtar/imzacilar"
-GUNCEL, HATA = "/run/tahta-guncellendi", "/run/tahta-guncelleme-hata"  # tahta-usb (root) yazar
+GUNCEL, HATA = "/run/tahta-guncellendi", "/run/tahta-guncelleme-hata"  # tahta-kurulum.sh ve tahta-usb (root) yazar
 GUNLER = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
@@ -459,16 +459,21 @@ button.k { background-image: linear-gradient(to bottom, #ff7a70, #e5322a); }
 
 
 def main():
-    import fcntl
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk, Gdk, GLib, Gio, Pango
 
-    kilit = open(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tahta-ajan.lock"), "w")
+    # Ekran başına tek ajan. Dosya kilidi yetmiyor: XDG_RUNTIME_DIR oturumdan oturuma değişince iki ajan birden açılabiliyor.
+    # Soyut soket adı tüm tahtada ortaktır, süreç bitince kendiliğinden boşalır. Kullanıcı numarası, çıkmış birinden
+    # kalan sürecin sonraki kullanıcının sayacını engellememesi içindir.
+    kilit = socket.socket(socket.AF_UNIX)
     try:
-        fcntl.flock(kilit, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        kilit.bind("\0tahta-ajan-%d%s" % (os.getuid(), os.environ.get("DISPLAY", ":0").split(".")[0]))
     except OSError:
-        return 0  # bu oturumda zaten çalışıyor
+        return 0  # bu ekranda zaten çalışıyor
+    calisma = "/run/user/%d" % os.getuid()
+    if os.path.isdir(calisma):
+        os.environ.setdefault("XDG_RUNTIME_DIR", calisma)
 
     css = Gtk.CssProvider()
     css.load_from_data(CSS)
@@ -528,6 +533,8 @@ def main():
         """Alttaki Pardus panelinin üst kenarı (ekran y'si); panel yoksa çalışma alanının altı. Panel her saniye yeniden aranır."""
         alan = alan_oku()
         alt = alan.y + alan.height
+        ekran_kutu = (ekran.get_primary_monitor() or ekran.get_monitor(0)).get_geometry()
+        ekran_alti = ekran_kutu.y + ekran_kutu.height
         kendi = (kart.get_window(), bal.get_window())
         Gdk.error_trap_push()  # sorgu sırasında kapanan pencere (BadWindow) ajanı kapatmasın
         try:
@@ -537,7 +544,7 @@ def main():
                 r = w.get_frame_extents()
                 dock = w.get_type_hint() == Gdk.WindowTypeHint.DOCK
                 ince = r.width >= alan.width // 2 and r.height <= 120  # DOCK işaretsiz ama panel gibi pencere
-                altta = r.y + r.height // 2 > alan.y + alan.height // 2
+                altta = r.y + r.height >= ekran_alti - 4  # yalnızca ekranın altına yapışık olan paneldir; yüzen küçük pencereden kaçılmaz
                 sagda = r.x + r.width > alan.x + alan.width - 300
                 if (dock or ince) and r.height < alan.height // 3 and altta and sagda:
                     alt = min(alt, r.y)
@@ -677,7 +684,7 @@ def main():
     # ama ajan güncelleme sırasında kapalı/eski sürümdeyse haber yine de bir kez gösterilir.
     gorulen_yol = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tahta-ajan-gorulen")
     onceki = dosya_oku(gorulen_yol).splitlines() + ["", ""]
-    goruldu = {GUNCEL: onceki[0], HATA: onceki[1]}
+    goruldu = {GUNCEL: os.environ.get("TAHTA_AJAN_GORULEN") or onceki[0], HATA: onceki[1]}
 
     deneme_yol = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tahta-ajan-balon")
 
@@ -689,6 +696,7 @@ def main():
             pass
 
     def yeniden_basla():
+        os.environ["TAHTA_AJAN_GORULEN"] = goruldu[GUNCEL]  # dosyaya yazılamadıysa aynı haberle durmadan yeniden başlamasın
         os.execv(sys.executable, [sys.executable] + sys.argv)  # yeni sürüm ajan kodunu kullan
         return False
 
@@ -798,7 +806,7 @@ tara() {
     case "$eski" in *[!0-9]*) eski=0 ;; esac
     [ "$yeni" -gt "$eski" ] || { rm -rf "$t"; continue; }
     if timeout 1800 sh "$t/tahta-kurulum.sh" > /var/log/tahta-usb.log 2>&1; then
-      echo "$yeni $(date +%s)" > /run/tahta-guncellendi; chmod 644 /run/tahta-guncellendi
+      :  # haberi (/run/tahta-guncellendi) kurulum betiği kendisi yazar
     else
       echo "$yeni $(date +%s)" > /run/tahta-guncelleme-hata; chmod 644 /run/tahta-guncelleme-hata
     fi
@@ -1388,6 +1396,7 @@ Description=Tahta ajani denetimi (dakikada bir)
 [Timer]
 OnBootSec=1min
 OnUnitActiveSec=1min
+AccuracySec=5s
 [Install]
 WantedBy=timers.target
 U_SON
@@ -1435,6 +1444,11 @@ echo "Sürüm : $(. /etc/os-release; echo "$PRETTY_NAME")"
 echo "Ad    : $(hostname)"
 echo "IP    : $(hostname -I)"
 if [ "$hata" = 0 ]; then
+  # Hangi yoldan yenilenirse yenilensin çalışan ajan yeni koda geçsin
+  onceki=$(cat /etc/tahta-surum 2>/dev/null || true)
+  if [ -n "$onceki" ] && [ "$onceki" != "$TAHTA_SURUM" ]; then
+    echo "$TAHTA_SURUM $(date +%s)" > /run/tahta-guncellendi; chmod 644 /run/tahta-guncellendi
+  fi
   echo "$TAHTA_SURUM" > /etc/tahta-surum
   # İmzalı paketle geldiyse (USB ya da komşu) komşulara sunmak için sakla
   if [ -f "$(dirname "$0")/MANIFEST.sig" ] && [ -f "$(dirname "$0")/MANIFEST" ]; then
