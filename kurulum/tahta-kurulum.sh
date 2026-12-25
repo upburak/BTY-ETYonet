@@ -8,7 +8,7 @@ set -e
 
 K=tahtayonetici
 # Kurulum betiğinde her değişiklikte aşağıdaki sayıyı ARTIRIN: USB'den güncelleme yalnızca daha büyük sürümü kabul eder (satırda başka yazı olmasın).
-TAHTA_SURUM=2026122504
+TAHTA_SURUM=2026122505
 HOME_K=/var/lib/$K   # /home dışında: giriş ekranında çıkmaz, /home sıfırlanırsa etkilenmez
 PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIMOAfT9QUlK6Qdbqmd4Pj/4oEGFcaoKFkKkounU57x2 tahta-yonetici'
 
@@ -1141,7 +1141,7 @@ cat > /usr/local/sbin/tahta-site.py <<'SITE_SON'
 #!/usr/bin/env python3
 # Durumu tahtanın SSH makine anahtarıyla imzalayıp siteye yollar. Gelen işi ancak yönetim anahtarının imzası
 # geçerliyse, bu tahta içinse, süresi dolmadıysa ve ilk kez geldiyse tahtayonetici hesabıyla çalıştırır.
-import base64, hashlib, json, os, random, re, signal, ssl, subprocess, tempfile, threading, time, urllib.request
+import base64, hashlib, hmac, json, os, random, re, signal, ssl, subprocess, tempfile, threading, time, urllib.request
 
 SITE = "https://btytechno.com/et/tahta.php"
 ANAHTAR = "/etc/ssh/ssh_host_ed25519_key"
@@ -1149,7 +1149,9 @@ IMZACI = "/etc/ssh/tahta-anahtar/imzacilar"
 GORULEN = "/var/lib/tahta/site-isler"
 HESAP = "tahtayonetici"
 CIKTI = 150000
-KIMLIK = hashlib.sha256(("tahta-site:" + open("/etc/machine-id").read().strip()).encode()).hexdigest()[:32]
+MAKINE = open("/etc/machine-id").read().strip()
+KIMLIK = hashlib.sha256(("tahta-site:" + MAKINE).encode()).hexdigest()[:32]
+GIZLI = hashlib.sha256(("tahta-gizli:" + MAKINE).encode()).digest()  # siteden geçen iş ve sonucun şifresi; panelle aynı
 BILGI = """i=$(ip route show default | awk '/default/ {print $5; exit}')
 echo "ip:$(ip -4 -o addr show dev "$i" scope global | awk '{split($4,a,"/"); print a[1]; exit}')"
 if [ -d "/sys/class/net/$i/wireless" ]; then echo tur:kablosuz; else echo tur:kablolu; fi
@@ -1203,6 +1205,23 @@ def ilk_kez(kimlik):
     return True
 
 
+def _akis(anahtar, ek, n, boy):
+    return int.from_bytes(hashlib.shake_256(b"akis" + anahtar + n + ek).digest(boy), "little")
+
+
+def sifrele(anahtar, ek, veri):
+    n = os.urandom(16)
+    g = (int.from_bytes(veri, "little") ^ _akis(anahtar, ek, n, len(veri))).to_bytes(len(veri), "little")
+    return n + hmac.new(b"imza" + anahtar, n + ek + g, "sha256").digest() + g
+
+
+def coz(anahtar, ek, paket):
+    n, im, g = paket[:16], paket[16:48], paket[48:]
+    if not hmac.compare_digest(im, hmac.new(b"imza" + anahtar, n + ek + g, "sha256").digest()):
+        raise ValueError("şifreli veri bozuk")
+    return (int.from_bytes(g, "little") ^ _akis(anahtar, ek, n, len(g))).to_bytes(len(g), "little")
+
+
 def calistir(i):
     p = subprocess.Popen(["runuser", "-u", HESAP, "--", "sh", "-c", i["komut"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, start_new_session=True, cwd="/")
@@ -1213,7 +1232,10 @@ def calistir(i):
         os.killpg(p.pid, signal.SIGKILL)
         cikti, hata, kod = b"", "tahtada süre doldu".encode(), 124
     with kilit:
-        sonuclar.append({"id": i["id"], "kod": kod, "cikti": cikti[-CIKTI:].decode("utf-8", "replace"), "hata": hata[-20000:].decode("utf-8", "replace")})
+        s = {"kod": kod, "cikti": cikti[-CIKTI:].decode("utf-8", "replace"), "hata": hata[-20000:].decode("utf-8", "replace")}
+        if "gizli" in i:
+            s = {"kod": 0, "hata": "", "cikti": base64.b64encode(sifrele(GIZLI, b"sonuc:" + i["id"].encode(), json.dumps(s).encode())).decode()}
+        sonuclar.append(dict(s, id=i["id"]))
     uyan.set()
 
 
@@ -1228,6 +1250,9 @@ def is_al(ham, imza):
         with kilit:
             sonuclar.append({"id": i["id"], "kod": 97, "cikti": "", "hata": "işin süresi geçmiş ya da tahtanın saati yanlış: " + time.strftime("%d.%m.%Y %H:%M")})
         return uyan.set()
+    if "gizli" in i:
+        komut, _, girdi = coz(GIZLI, b"is:" + i["id"].encode(), base64.b64decode(i["gizli"])).partition(b"\n")
+        i.update(komut=json.loads(komut), girdi=base64.b64encode(girdi))
     if not ilk_kez(i["id"]):
         return
     with kilit:
@@ -1261,11 +1286,11 @@ def tur():
 
 
 def main():
-    son_hata, bekle = "", 30
+    son_hata, bekle, ust_uste = "", 30, 0
     while True:
         uyan.clear()
         try:
-            bekle = tur()
+            bekle, ust_uste = tur(), 0
             if son_hata:
                 print("siteye yeniden ulaşıldı", flush=True)
             son_hata = ""
@@ -1273,7 +1298,8 @@ def main():
             h = repr(e)[:300]
             if h != son_hata:  # günlük aynı satırla dolmasın
                 print("siteye bildirilemedi:", h, flush=True)
-            son_hata, bekle = h, min(max(bekle, 30) * 2, 300)
+            son_hata, ust_uste = h, ust_uste + 1
+            bekle = 5 if ust_uste < 4 else min(max(bekle, 30) * 2, 300)  # kısa kopmada süren iş beklemesin
             time.sleep(3)
         uyan.wait(bekle * random.uniform(0.9, 1.1))
 
